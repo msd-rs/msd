@@ -5,27 +5,25 @@ use crate::{
   errors::DbError,
   index::IndexItem,
   serde::DbBinary,
-  worker::cache::CacheValue,
+  worker::cache::{CacheValue, LastChunk},
 };
 
 use super::Worker;
 use msd_request::{Key, RequestKey};
 use msd_store::MsdStore;
-use msd_table::{LazyChunk, Table};
 
 impl<S: MsdStore> Worker<S> {
   /// Ensure that the cache for the given request key is initialized.
-  /// If not, load the necessary data from the store.
-  /// # Returns
-  /// - Ok(true) if the cache was successfully initialized or already present.
-  /// - Ok(false) if there is no data to initialize the cache. Caller should handle this case.
-  ///   - For queries, this means returning an empty result.
-  ///   - For inserts, can proceed to create new data.
-  /// - Err(DbError) if there was an error during the process.
+  /// Loads only `index` from the store; data chunks/groups are lazily loaded on demand.
   pub(crate) fn ensure_cache_initialized(&mut self, key: &RequestKey) -> Result<bool, DbError> {
     if self.cache.contains_key(key) {
       return Ok(true);
     }
+    let schema = self
+      .schema
+      .get(&key.table)
+      .ok_or_else(|| DbError::TableNotFound(key.table.clone()))?;
+
     let index_key = Key::new_index(&key.obj);
     let mut decode_err: Option<DbError> = None;
     let index_opt = self.store.get_with(index_key, &key.table, |bytes| {
@@ -45,22 +43,22 @@ impl<S: MsdStore> Worker<S> {
       Some(idx) if !idx.is_empty() => idx,
       _ => return Ok(false),
     };
-    let last_seq = (index.len() - 1) as u32;
-    let data_key = Key::new_data(&key.obj, last_seq);
-    let data = self
-      .store
-      .get(data_key, &key.table)?
-      .ok_or(DbError::ChunkMissing(key.clone(), last_seq))?;
+
     self.cache.insert(
       key.clone(),
       CacheValue {
-        cached: Table::default(),
-        lazy_last: Some(LazyChunk::new(data.into_boxed_slice())),
+        last: LastChunk::Lazy {
+          slots: vec![None; schema.group_count],
+          access: vec![0; schema.group_count],
+        },
         lazy_prev: None,
         index,
         state: Vec::new(),
         chan: None,
         last_changed: 0,
+        dirty: false,
+        last_access: 0,
+        cached_bytes: 0,
       },
     );
     Ok(true)

@@ -13,7 +13,7 @@ use crate::opt::{
 use crate::serde::{
   d64_array_deserialize, d64_array_serialize, datetime_array_deserialize, datetime_array_serialize,
 };
-use crate::{D64, DataType, TableError, Variant, VariantMutRef, VariantRef};
+use crate::{D64, D64_NAN, DataType, TableError, Variant, VariantMutRef, VariantRef};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -57,6 +57,16 @@ impl Series {
       //DataType::Decimal128 => Series::Decimal128(vec![D128::default(); rows]),
       DataType::Bool => Series::Bool(vec![false; rows]),
       DataType::DateTime => Series::DateTime(vec![0; rows]),
+    }
+  }
+
+  /// Create a series of `rows` empty/missing values (NaN for float/decimal types).
+  pub fn empty_rows(data_type: DataType, rows: usize) -> Self {
+    match data_type {
+      DataType::Float32 => Series::Float32(vec![f32::NAN; rows]),
+      DataType::Float64 => Series::Float64(vec![f64::NAN; rows]),
+      DataType::Decimal64 => Series::Decimal64(vec![D64_NAN; rows]),
+      other => Series::new(other, rows),
     }
   }
 
@@ -438,6 +448,35 @@ impl Series {
     }
   }
 
+  /// Return `true` if the series is already sorted in the requested direction.
+  pub fn is_sorted(&self, descending: bool) -> bool {
+    fn slice_sorted<T: PartialOrd>(s: &[T], descending: bool) -> bool {
+      if s.len() <= 1 {
+        return true;
+      }
+      if descending {
+        s.windows(2).all(|w| w[0] >= w[1])
+      } else {
+        s.windows(2).all(|w| w[0] <= w[1])
+      }
+    }
+
+    match self {
+      Series::Null => true,
+      Series::DateTime(v) => slice_sorted(v, descending),
+      Series::Int64(v) => slice_sorted(v, descending),
+      Series::Float64(v) => slice_sorted(v, descending),
+      Series::Decimal64(v) => slice_sorted(v, descending),
+      Series::String(v) => slice_sorted(v, descending),
+      Series::Bool(v) => slice_sorted(v, descending),
+      Series::Int32(v) => slice_sorted(v, descending),
+      Series::UInt32(v) => slice_sorted(v, descending),
+      Series::UInt64(v) => slice_sorted(v, descending),
+      Series::Float32(v) => slice_sorted(v, descending),
+      Series::Bytes(v) => slice_sorted(v, descending),
+    }
+  }
+
   /// Return `true` if all elements are non-NaN and strictly increasing (`a[i] < a[i + 1]`).
   pub fn is_strictly_increasing(&self) -> bool {
     fn slice_strictly_inc<T: PartialOrd>(s: &[T]) -> bool {
@@ -540,6 +579,30 @@ impl Series {
       //Series::Decimal128(v) => v.len(),
       Series::Bool(v) => v.len(),
       Series::DateTime(v) => v.len(),
+    }
+  }
+
+  /// Approximate heap memory footprint of this `Series` in bytes.
+  pub fn approx_bytes(&self) -> usize {
+    match self {
+      Series::Null => 0,
+      Series::Bool(v) => v.capacity(),
+      Series::Int32(v) => v.capacity() * 4,
+      Series::UInt32(v) => v.capacity() * 4,
+      Series::Float32(v) => v.capacity() * 4,
+      Series::DateTime(v) => v.capacity() * 8,
+      Series::Int64(v) => v.capacity() * 8,
+      Series::UInt64(v) => v.capacity() * 8,
+      Series::Float64(v) => v.capacity() * 8,
+      Series::Decimal64(v) => v.capacity() * 8,
+      Series::String(v) => {
+        v.capacity() * std::mem::size_of::<String>()
+          + v.iter().map(|s| s.capacity()).sum::<usize>()
+      }
+      Series::Bytes(v) => {
+        v.capacity() * std::mem::size_of::<Vec<u8>>()
+          + v.iter().map(|b| b.capacity()).sum::<usize>()
+      }
     }
   }
 

@@ -7,7 +7,7 @@ use smol_str::SmolStr;
 use crate::errors::DbError;
 
 /// ChanItem is a field how to send to other Table
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum ChanItem {
   /// Copy the field with the index
   Copy { id: usize },
@@ -78,14 +78,14 @@ impl ChanItem {
 }
 
 /// Chan is a list of ChanItem, describe how a row in current Table send to other Table
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Chan {
   items: Vec<ChanItem>,
   target: Vec<SmolStr>,
 }
 
 impl Chan {
-  pub fn apply(&mut self, row: &Vec<Variant>) -> Vec<Variant> {
+  pub fn apply(&mut self, row: &[Variant]) -> Vec<Variant> {
     let mut new_row = Vec::with_capacity(self.items.len());
     for item in &mut self.items {
       match item {

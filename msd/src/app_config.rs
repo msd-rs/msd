@@ -115,6 +115,10 @@ pub struct ServerOptions {
   /// background flush interval in micro seconds
   #[arg(short = 'i', long = "bg-flush-interval", default_value = "5m", value_parser = parse_duration)]
   pub flush_interval: Duration,
+
+  /// Maximum in-memory cache size across all workers in MB (0 = unlimited)
+  #[arg(long = "max-cache-mb", default_value_t = 1024, env = "MSD_MAX_CACHE_MB")]
+  pub max_cache_mb: usize,
 }
 
 /// Shell options

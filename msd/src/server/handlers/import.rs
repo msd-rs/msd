@@ -88,7 +88,7 @@ pub async fn handle_table(
 
   state
     .db
-    .get_schema(&table_name)
+    .get_schema_arc(&table_name)
     .map_err(|e| (axum::http::StatusCode::NOT_FOUND, e.to_string()))?;
 
   let truncate = q.truncate;
@@ -156,7 +156,7 @@ fn spawn_binary_workers(
   worker_idx: usize,
   state: AppStateRef,
   table_name: String,
-  schema: Table,
+  schema: Arc<msd_db::TableSchema>,
   truncate: Option<bool>,
 ) -> mpsc::Sender<Vec<u8>> {
   let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -178,7 +178,7 @@ fn spawn_binary_workers(
             .and_then(|v| v.get_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
-          if !schema.same_shape(&table) {
+          if !schema.table.same_shape(&table) {
             return Err(format!(
               "schema mismatch for table '{}' obj '{}'",
               table_name, obj
@@ -413,7 +413,7 @@ async fn handle_table_binary(
 
   // 1. get the schema of the table by table_name
   let schema = db
-    .get_schema(&table_name)
+    .get_schema_arc(&table_name)
     .map_err(|e| (axum::http::StatusCode::NOT_FOUND, e.to_string()))?;
 
   // 3. spawn workers

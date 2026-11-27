@@ -47,6 +47,7 @@ pub async fn run(server_options: &ServerOptions) -> Result<()> {
   info!("Database path:     {}", app_options.db_path);
   info!("Listening on:      {}", server_options.listen_addr);
   info!("Worker threads:    {}", server_options.worker_threads);
+  info!("Max cache MB:      {}", server_options.max_cache_mb);
   info!("Timezone offset:   {}", app_options.tz_offset.unwrap());
   info!(
     "Log directory:     {}",
@@ -78,6 +79,7 @@ pub async fn run(server_options: &ServerOptions) -> Result<()> {
   let options = MsdDbOptions {
     worker_count: server_options.worker_threads,
     refresh_interval: server_options.flush_interval.whole_microseconds() as i64,
+    max_cache_bytes: server_options.max_cache_mb.saturating_mul(1024 * 1024),
   };
   let db = MsdDb::new(store, options).await?;
 

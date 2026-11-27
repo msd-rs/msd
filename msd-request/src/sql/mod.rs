@@ -644,14 +644,24 @@ fn parse_create_table(stmt: Statement) -> Result<Vec<SqlRequest>, RequestError> 
               }
               continue;
             }
-            let value = if key.eq_ignore_ascii_case("chunkSize") {
-              Variant::UInt32(v_clean.parse::<u32>().unwrap_or_default())
+            let (norm_key, value) = if key.eq_ignore_ascii_case("chunkSize") {
+              let val = match v_clean.parse::<u32>() {
+                Ok(n) => Variant::UInt32(n),
+                Err(_) => Variant::String(v_clean.to_string()),
+              };
+              ("chunkSize".to_string(), val)
+            } else if key.eq_ignore_ascii_case("groupSize") {
+              let val = match v_clean.parse::<u32>() {
+                Ok(n) => Variant::UInt32(n),
+                Err(_) => Variant::String(v_clean.to_string()),
+              };
+              ("groupSize".to_string(), val)
             } else if let Ok(n) = v_clean.parse::<f64>() {
-              Variant::Float64(n)
+              (key.to_string(), Variant::Float64(n))
             } else {
-              Variant::String(v_clean.to_string())
+              (key.to_string(), Variant::String(v_clean.to_string()))
             };
-            meta.insert(key.to_string(), value);
+            meta.insert(norm_key, value);
           }
         }
       }

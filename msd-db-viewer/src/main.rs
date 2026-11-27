@@ -5,10 +5,10 @@ use std::{collections::HashSet, path::PathBuf};
 
 use anyhow::Result;
 use clap::Parser;
-use msd_db::{DbBinary, index::IndexItem};
+use msd_db::{DbBinary, TableSchema, index::IndexItem};
 use msd_request::Key;
 use msd_store::{MsdStore, RocksDbStore};
-use msd_table::Table;
+use msd_table::{Field, Table, decode_all_series, is_chunk_v2};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -83,6 +83,14 @@ async fn view_table(store: &RocksDbStore, table: &str, key: &str) -> Result<()> 
 
   let mut objects = HashSet::new();
 
+  let schema_key = format!("table.{}", table);
+  let table_schema = store
+    .get(schema_key.as_bytes(), "__SCHEMA__")
+    .ok()
+    .flatten()
+    .and_then(|bytes| Table::from_bytes(&bytes).ok())
+    .map(TableSchema::from_table);
+
   store.prefix_with(key, None, table, false, |k, v| {
     let index_key = match Key::try_from(k) {
       Ok(k) => k,
@@ -135,13 +143,44 @@ async fn view_table(store: &RocksDbStore, table: &str, key: &str) -> Result<()> 
       println!("\"Key\": \"{}\",", index_key);
       println!("\"Kind\": \"Data\",");
       print!("\"Value\": ");
-      match Table::from_bytes(v) {
-        Ok(t) => {
-          serde_json::to_writer_pretty(std::io::stdout(), &t).unwrap();
-          println!();
+      if is_chunk_v2(v) {
+        match decode_all_series(v) {
+          Ok((_, series_vec)) => {
+            let group_id = index_key.get_group().unwrap_or(0) as usize;
+            let fields: Vec<Field> = series_vec
+              .into_iter()
+              .enumerate()
+              .map(|(local_idx, series)| {
+                let name = table_schema
+                  .as_ref()
+                  .and_then(|s| {
+                    s.group_global_cols
+                      .get(group_id)
+                      .and_then(|cols| cols.get(local_idx))
+                      .and_then(|&gi| s.table.column_by_index(gi))
+                  })
+                  .map(|f| f.name.clone())
+                  .unwrap_or_else(|| format!("col_{}", local_idx));
+                Field::new_with_data(name, series.data_type(), series)
+              })
+              .collect();
+            let t = Table::from_columns(fields);
+            serde_json::to_writer_pretty(std::io::stdout(), &t).unwrap();
+            println!();
+          }
+          Err(e) => {
+            println!("Failed to decode v2 chunk: {}", e);
+          }
         }
-        Err(e) => {
-          println!("Failed to decode value: {}", e);
+      } else {
+        match Table::from_bytes(v) {
+          Ok(t) => {
+            serde_json::to_writer_pretty(std::io::stdout(), &t).unwrap();
+            println!();
+          }
+          Err(e) => {
+            println!("Failed to decode value: {}", e);
+          }
         }
       }
       print!("}}");

@@ -3,21 +3,27 @@
 
 use std::vec;
 
-use msd_request::{InsertResponse, Key, RequestError, RequestKey};
+use msd_request::{InsertResponse, RequestError, RequestKey};
+use msd_store::{MsdStore, StoreBatchOp};
 use msd_table::{
-  DataType, Table, Variant, VariantRef, get_local_offset, now_with_tz, parse_unit,
-  round_ts_with_tz,
+  Series, Table, Variant, VariantRef, decode_all_series, encode_chunk_v2, get_local_offset,
+  now_with_tz, round_ts_with_tz,
 };
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace, warn};
 
-use super::{MsdStore, Worker};
+use super::Worker;
 use crate::errors::DbError;
 use crate::index::IndexItem;
 use crate::request::{InsertRequest, MsdRequest};
-use crate::serde::DbBinary;
-use crate::worker::agg_state::AggState;
-use crate::worker::cache::CacheValue;
-use crate::worker::chan::Chan;
+use crate::schema::TableSchema;
+use crate::worker::cache::{CacheValue, LastChunk};
+
+struct LoadedHistChunk {
+  seq: u32,
+  pk_series: Vec<i64>,
+  groups: FxHashMap<u16, (Vec<Series>, bool)>,
+}
 
 impl<S: MsdStore> Worker<S> {
   pub(super) fn handle_insert(&mut self, req: InsertRequest) -> Result<InsertResponse, DbError> {
@@ -28,24 +34,19 @@ impl<S: MsdStore> Worker<S> {
     }
 
     let key = req.key.clone();
-    self.ensure_cache_initialized(&req.key)?;
-
     if req.truncate.unwrap_or(false) {
-      match self.cache.remove(&req.key) {
-        Some(item) => {
-          Self::delete_cache_item(&self.store, &req.key, &item)?;
-        }
-        None => {}
-      }
+      let schema_opt = self.schema.get(&req.key.table).cloned();
+      let removed = self.cache.remove(&req.key);
+      let index_len = removed.as_ref().map(|item| item.index.len());
+      Self::delete_object_data(&*self.store, schema_opt.as_deref(), &req.key, index_len)?;
+    } else {
+      self.ensure_cache_initialized(&req.key)?;
     }
 
     let (resp, chan_table) = self.on_insert_existing(req)?;
 
-    match chan_table {
-      Some(table) => {
-        self.on_insert_chan(&key, table)?;
-      }
-      None => {}
+    if let Some(table) = chan_table {
+      self.on_insert_chan(&key, table)?;
     }
     Ok(resp)
   }
@@ -54,85 +55,92 @@ impl<S: MsdStore> Worker<S> {
     &mut self,
     mut req: InsertRequest,
   ) -> Result<(InsertResponse, Option<Vec<Option<Table>>>), DbError> {
-    // Get schema for this table
     let schema = self
       .schema
       .get(&req.key.table)
-      .ok_or_else(|| DbError::TableNotFound(req.key.table.clone()))?;
-    let pk_col = schema.pk_column();
+      .ok_or_else(|| DbError::TableNotFound(req.key.table.clone()))?
+      .clone();
+    let pk_col = schema.pk_col;
+    let round_unit = schema.round_unit;
+    let chunk_size = schema.chunk_size;
+    let tz_offset = get_local_offset();
 
-    // Convert insert data to table and sort by pk ascending
     let mut incoming = req.take_table()?;
     incoming.sort_by_pk(false);
 
-    // Get round unit from table metadata
-    let round_unit = schema
-      .get_table_meta("round")
-      .and_then(|v| v.get_str())
-      .and_then(|s| parse_unit(s).ok())
-      .unwrap_or((1, b's'));
+    if !self.cache.contains_key(&req.key) {
+      self.cache.insert(
+        req.key.clone(),
+        CacheValue {
+          index: vec![IndexItem::default()],
+          last: LastChunk::Materialized(schema.new_empty_series()),
+          lazy_prev: None,
+          state: schema.build_agg_states(),
+          chan: schema.clone_chans(),
+          last_changed: 0,
+          dirty: false,
+          last_access: 0,
+          cached_bytes: 0,
+        },
+      );
+    }
+    let cache = self.cache.get_mut(&req.key).unwrap();
+    cache.materialize_for_write(&*self.store, &req.key, &schema)?;
 
-    let tz_offset = get_local_offset();
-
-    // Get chunk size from metadata
-    let chunk_size = schema
-      .get_table_meta("chunkSize")
-      .and_then(|v| v.cast(DataType::UInt32).and_then(|v| v.get_u32().copied()))
-      .unwrap_or(200) as usize;
-
-    // Get cache for this key
-    let cache = self.cache.entry(req.key.clone()).or_insert_with(|| CacheValue {
-      index: vec![IndexItem::default()],
-      cached: schema.to_empty(),
-      lazy_last: None,
-      lazy_prev: None,
-      state: AggState::table_states(schema),
-      chan: Chan::parse_from_table(schema),
-      last_changed: 0,
-    });
-    cache.materialize_for_write(schema)?;
-
-    // Get the min pk from cached table (first row's pk)
-    let cached_last_pk = cache.last_pk();
-
+    let cached_last_pk = cache.last_pk(pk_col);
     debug!(
       key = ?req.key,
       cached_last_pk,
       "Found existing cache for insert"
     );
 
-    // Track new or modified historical chunks to flush
-    let mut new_chunks: Vec<(u32, msd_table::Table)> = Vec::new();
-    // Currently loaded historical chunk: (seq, table, is_dirty)
-    let mut loaded_chunk: Option<(u32, msd_table::Table, bool)> = None;
+    let mut new_chunks: Vec<(u32, Vec<Series>)> = Vec::new();
+    let mut loaded_chunk: Option<LoadedHistChunk> = None;
+    let mut last_dirty = false;
 
     let mut chan_table = cache.chan.as_ref().map(|a| {
       a.iter()
         .map(|c| {
           c.table()
             .and_then(|name| self.schema.get(name))
-            .map(|schema| schema.to_empty())
+            .map(|s| s.table.to_empty())
         })
         .collect::<Vec<_>>()
     });
 
-    // Process each incoming row
+    let LastChunk::Materialized(cols) = &mut cache.last else {
+      unreachable!("cache must be materialized after materialize_for_write");
+    };
+    let index = &mut cache.index;
+    let state = &mut cache.state;
+    let chan_opt = &mut cache.chan;
+    let lazy_prev = &mut cache.lazy_prev;
+
     let mut incoming_iter = incoming.rows(false);
     while let Some(row) = incoming_iter.next_cached() {
-      debug!(?row, "Processing incoming row");
-      // Get the incoming pk and optionally round it
       let raw_pk = row[pk_col].get_datetime().copied().unwrap_or(0);
       let pk = round_ts_with_tz(raw_pk, &round_unit, tz_offset).unwrap_or(raw_pk);
-      let cached_last_pk = cache.last_pk();
-      let cached_row_count = cache.cached.row_count();
+      let cached_row_count = cols.first().map_or(0, |s| s.len());
+      let cached_last_pk = cols
+        .get(pk_col)
+        .and_then(|s| s.get_datetime())
+        .and_then(|ts| ts.last())
+        .copied()
+        .unwrap_or(0);
 
       // Handle historical rows with pk less than cached last pk
       if cached_row_count > 0 && pk < cached_last_pk {
-        let cached_first_pk = cache.first_pk();
+        let cached_first_pk = cols
+          .get(pk_col)
+          .and_then(|s| s.get_datetime())
+          .and_then(|ts| ts.first())
+          .copied()
+          .unwrap_or(0);
         if pk >= cached_first_pk {
-          // Case 1: pk falls within the range of cache.cached
-          if let Some(row_idx) = Self::find_pk_row(&cache.cached, pk_col, pk) {
-            Self::overwrite_row(&mut cache.cached, row_idx, pk_col, row);
+          // Case 1: pk falls within the range of current last chunk
+          if let Some(row_idx) = Self::find_pk_row_in_series(cols, pk_col, pk) {
+            Self::overwrite_series_row(cols, row_idx, pk_col, row);
+            last_dirty = true;
           } else {
             warn!(
               key = ?req.key,
@@ -142,8 +150,8 @@ impl<S: MsdStore> Worker<S> {
             );
           }
         } else {
-          // Case 2: pk is older than cache.cached, search historical chunks in index
-          let hist_index = &cache.index[..cache.index.len().saturating_sub(1)];
+          // Case 2: pk is older than current last chunk, search historical chunks in index
+          let hist_index = &index[..index.len().saturating_sub(1)];
           let target_seq = hist_index
             .binary_search_by(|item| {
               if pk < item.start {
@@ -158,30 +166,66 @@ impl<S: MsdStore> Worker<S> {
             .map(|idx| idx as u32);
 
           if let Some(seq) = target_seq {
-            if let Some((loaded_seq, _, _)) = &loaded_chunk {
-              if *loaded_seq != seq {
-                if let Some((old_seq, old_table, true)) = loaded_chunk.take() {
-                  new_chunks.push((old_seq, old_table));
-                } else {
-                  loaded_chunk = None;
+            if loaded_chunk.as_ref().is_some_and(|c| c.seq != seq) {
+              if let Some(old) = loaded_chunk.take() {
+                Self::flush_hist_groups(&*self.store, &schema, &req.key, old.seq, old.groups)?;
+                if lazy_prev.as_ref().is_some_and(|(s, _)| *s == old.seq) {
+                  *lazy_prev = None;
                 }
               }
             }
 
             if loaded_chunk.is_none() {
-              let data_key = Key::new_data(&req.key.obj, seq);
+              let (pk_group_id, pk_local) = schema.col_loc[pk_col];
+              let data_key = schema.data_key(&req.key.obj, pk_group_id, seq);
               let data = self
                 .store
                 .get(data_key, &req.key.table)?
                 .ok_or_else(|| DbError::ChunkMissing(req.key.clone(), seq))?;
-              let chunk_table: Table = DbBinary::from_bytes(&data)?;
-              loaded_chunk = Some((seq, chunk_table, false));
+              let (_, pk_group_series) = decode_all_series(&data)?;
+              let pk_series = pk_group_series
+                .get(pk_local as usize)
+                .and_then(|s| s.get_datetime())
+                .cloned()
+                .unwrap_or_default();
+              let mut groups = FxHashMap::default();
+              groups.insert(pk_group_id, (pk_group_series, false));
+              loaded_chunk = Some(LoadedHistChunk {
+                seq,
+                pk_series,
+                groups,
+              });
             }
 
-            if let Some((_, chunk_table, dirty)) = loaded_chunk.as_mut() {
-              if let Some(row_idx) = Self::find_pk_row(chunk_table, pk_col, pk) {
-                Self::overwrite_row(chunk_table, row_idx, pk_col, row);
-                *dirty = true;
+            if let Some(loaded) = loaded_chunk.as_mut() {
+              if let Ok(row_idx) = loaded.pk_series.binary_search(&pk) {
+                let hist_rows = loaded.pk_series.len();
+                for (col_idx, cell_value) in row.iter().enumerate() {
+                  if col_idx == pk_col || cell_value.is_empty() {
+                    continue;
+                  }
+                  let (g, local_idx) = schema.col_loc[col_idx];
+                  if !loaded.groups.contains_key(&g) {
+                    let data_key = schema.data_key(&req.key.obj, g, seq);
+                    let group_series = match self.store.get(data_key, &req.key.table)? {
+                      Some(bytes) => decode_all_series(&bytes)?.1,
+                      None if schema.is_grouped() && g > 0 => schema.group_global_cols[g as usize]
+                        .iter()
+                        .map(|&gi| Series::empty_rows(schema.col_types[gi], hist_rows))
+                        .collect(),
+                      None => return Err(DbError::ChunkMissing(req.key.clone(), seq)),
+                    };
+                    loaded.groups.insert(g, (group_series, false));
+                  }
+                  if let Some((group_series, dirty)) = loaded.groups.get_mut(&g) {
+                    if let Some(series) = group_series.get_mut(local_idx as usize) {
+                      if let Some(cell_mut) = series.get_mut(row_idx) {
+                        let _ = cell_mut.set(cell_value.to_variant());
+                        *dirty = true;
+                      }
+                    }
+                  }
+                }
               } else {
                 warn!(
                   key = ?req.key,
@@ -213,137 +257,166 @@ impl<S: MsdStore> Worker<S> {
       );
 
       if pk == cached_last_pk && cached_row_count > 0 {
-        // Update existing row using agg states
+        // Update existing row using sparse agg states
         let last_row_idx = cached_row_count - 1;
         for (col_idx, cell_value) in row.iter().enumerate() {
-          if col_idx == pk_col {
-            continue; // Skip pk column
-          }
-
-          // Skip empty cells
-          if cell_value.is_empty() {
+          if col_idx == pk_col || cell_value.is_empty() {
             continue;
           }
 
           let cell_value: Variant = cell_value.to_variant();
-
-          // Update agg state and set the aggregated value
-          if let Some(Some(agg_state)) = cache.state.get_mut(col_idx) {
+          if let Ok(state_pos) = state.binary_search_by_key(&col_idx, |&(c, _)| c) {
+            let agg_state = &mut state[state_pos].1;
             agg_state.update(&cell_value);
             let agg_value = agg_state.get();
-            if let Some(cell_mut) = cache.cached.get_cell_mut(last_row_idx, col_idx) {
+            if let Some(cell_mut) = cols[col_idx].get_mut(last_row_idx) {
               let _ = cell_mut.set(agg_value);
             }
-          } else {
-            // No agg state, just overwrite with the new value
-            if let Some(cell_mut) = cache.cached.get_cell_mut(last_row_idx, col_idx) {
-              let _ = cell_mut.set(cell_value.clone());
-            }
+          } else if let Some(cell_mut) = cols[col_idx].get_mut(last_row_idx) {
+            let _ = cell_mut.set(cell_value);
           }
         }
+        last_dirty = true;
       } else {
-        // Append new row
-        // First check if we need to rotate chunk
-        if cache.cached.row_count() >= chunk_size {
-          // Rotate chunk: save current chunk and create new empty one
+        // Append new row; check chunk rotation first
+        if cached_row_count >= chunk_size {
           assert!(
-            cache.index.len() > 0,
+            !index.is_empty(),
             "Cache index should have at least one item when rotating chunk"
           );
-          let seq = (cache.index.len() - 1) as u32;
-          let old_chunk = std::mem::replace(&mut cache.cached, schema.to_empty());
-          cache.lazy_prev = None;
-          // Add new index item
-          cache.index.push(IndexItem::default());
+          let seq = (index.len() - 1) as u32;
+          let old_cols = std::mem::replace(cols, schema.new_empty_series());
+          *lazy_prev = None;
+          index.push(IndexItem::default());
+          new_chunks.push((seq, old_cols));
+        }
 
-          // Queue chunk for flushing
-          new_chunks.push((seq, old_chunk));
+        // Reset sparse agg states
+        for (_, s) in state.iter_mut() {
+          s.reset();
         }
-        // Reset agg states
-        for state in cache.state.iter_mut() {
-          if let Some(s) = state {
-            s.reset();
-          }
-        }
-        // Build the row with rounded pk
+
+        // Build row with rounded pk
         let mut new_row: Vec<Variant> = row.iter().map(|r| r.clone().into()).collect();
         new_row[pk_col] = Variant::DateTime(pk);
 
-        // Update agg states for this new row
-        for (col_idx, cell_value) in new_row.iter().enumerate() {
-          if col_idx == pk_col {
-            continue;
-          }
-          if let Some(Some(agg_state)) = cache.state.get_mut(col_idx) {
-            agg_state.update(cell_value);
+        // Update sparse agg states for this new row
+        for (col_idx, s) in state.iter_mut() {
+          if *col_idx != pk_col {
+            s.update(&new_row[*col_idx]);
           }
         }
 
-        cache
-          .chan
-          .as_mut()
-          .zip(chan_table.as_mut())
-          .map(|(chans, tables)| {
-            chans
-              .iter_mut()
-              .zip(tables.iter_mut())
-              .for_each(|(chan, table)| {
-                if let Some(table) = table {
-                  match table.push_row(chan.apply(&new_row)) {
-                    Ok(_) => {}
-                    Err(err) => {
-                      debug!(
-                        key = ?req.key,
-                        %err,
-                        "Failed to push row to chan table"
-                      );
-                    }
-                  }
-                }
-              })
-          });
+        if let Some((chans, tables)) = chan_opt.as_mut().zip(chan_table.as_mut()) {
+          for (chan, table) in chans.iter_mut().zip(tables.iter_mut()) {
+            if let Some(table) = table {
+              if let Err(err) = table.push_row(chan.apply(&new_row)) {
+                debug!(
+                  key = ?req.key,
+                  %err,
+                  "Failed to push row to chan table"
+                );
+              }
+            }
+          }
+        }
 
-        cache.cached.push_row(new_row).map_err(DbError::from)?;
-        cache.index.last_mut().map(|item| {
+        if new_row.len() != cols.len() {
+          return Err(DbError::TableError(
+            msd_table::TableError::ColumnCountMismatch(cols.len(), new_row.len()),
+          ));
+        }
+        for (series, val) in cols.iter_mut().zip(new_row) {
+          series.push(val).map_err(DbError::from)?;
+        }
+
+        if let Some(item) = index.last_mut() {
           if item.count == 0 {
             item.start = pk;
           }
           item.count += 1;
           item.end = pk;
-        });
+        }
+        last_dirty = true;
       }
     }
 
-    if let Some((seq, chunk, true)) = loaded_chunk.take() {
-      new_chunks.push((seq, chunk));
+    if let Some(old) = loaded_chunk.take() {
+      let seq = old.seq;
+      let had_dirty = old.groups.values().any(|(_, d)| *d);
+      Self::flush_hist_groups(&*self.store, &schema, &req.key, seq, old.groups)?;
+      if had_dirty && lazy_prev.as_ref().is_some_and(|(s, _)| *s == seq) {
+        *lazy_prev = None;
+      }
     }
 
-    // Flush all new or modified historical chunks to storage
-    for (seq, chunk) in new_chunks.iter() {
-      if cache.lazy_prev.as_ref().is_some_and(|(s, _)| s == seq) {
-        cache.lazy_prev = None;
+    // Flush all rotated historical chunks atomically
+    for (seq, chunk_cols) in &new_chunks {
+      if lazy_prev.as_ref().is_some_and(|(s, _)| s == seq) {
+        *lazy_prev = None;
       }
-      Self::flush_chunk(self.store.clone(), &req.key, chunk, *seq)?;
+      Self::flush_chunk_groups(&*self.store, &schema, &req.key, chunk_cols, *seq)?;
     }
-    // Update last changed time, this will trigger flush in next flush interval
-    cache.last_changed = now_with_tz(tz_offset);
+
+    if last_dirty {
+      cache.dirty = true;
+      cache.last_changed = now_with_tz(tz_offset);
+    }
+    self.cache.touch_and_refresh(&req.key, None);
+    self.maybe_evict_cache(Some(&req.key));
     Ok((Table::default(), chan_table))
   }
 
-  fn find_pk_row(table: &Table, pk_col: usize, pk: i64) -> Option<usize> {
-    table
-      .column_by_index(pk_col)
-      .and_then(|col| col.data.get_datetime())
+  fn flush_hist_groups(
+    store: &S,
+    schema: &TableSchema,
+    key: &RequestKey,
+    seq: u32,
+    groups: FxHashMap<u16, (Vec<Series>, bool)>,
+  ) -> Result<(), DbError> {
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (g, (group_series, dirty)) in groups {
+      if !dirty {
+        continue;
+      }
+      let row_count = group_series.first().map_or(0, |s| s.len());
+      let data_key = schema.data_key(&key.obj, g, seq).into_bytes();
+      let data_val = encode_chunk_v2(group_series.iter(), row_count)?;
+      encoded.push((data_key, data_val));
+    }
+    if encoded.is_empty() {
+      return Ok(());
+    }
+    let ops: Vec<StoreBatchOp<'_>> = encoded
+      .iter()
+      .map(|(k, v)| StoreBatchOp::Put { key: k, value: v })
+      .collect();
+    store
+      .write_batch(&key.table, &ops)
+      .map_err(DbError::from)
+  }
+
+  fn find_pk_row_in_series(cols: &[Series], pk_col: usize, pk: i64) -> Option<usize> {
+    cols
+      .get(pk_col)
+      .and_then(|s| s.get_datetime())
       .and_then(|ts| ts.binary_search(&pk).ok())
   }
 
-  fn overwrite_row(table: &mut Table, row_idx: usize, pk_col: usize, row: &[VariantRef<'_>]) {
+  fn overwrite_series_row(
+    cols: &mut [Series],
+    row_idx: usize,
+    pk_col: usize,
+    row: &[VariantRef<'_>],
+  ) {
     for (col_idx, cell_value) in row.iter().enumerate() {
       if col_idx == pk_col || cell_value.is_empty() {
         continue;
       }
-      if let Some(cell_mut) = table.get_cell_mut(row_idx, col_idx) {
-        let _ = cell_mut.set(cell_value.to_variant());
+      if let Some(series) = cols.get_mut(col_idx) {
+        if let Some(cell_mut) = series.get_mut(row_idx) {
+          let _ = cell_mut.set(cell_value.to_variant());
+        }
       }
     }
   }
@@ -380,37 +453,6 @@ impl<S: MsdStore> Worker<S> {
         }
       }
     }
-
-    // match self
-    //   .cache
-    //   .get(key)
-    //   .and_then(|cache| cache.chan.as_ref())
-    //   .map(|chan| chan.tables())
-    // {
-    //   Some(tables) => {
-    //     for table in tables {
-    //       let chan_request = InsertRequest {
-    //         key: RequestKey {
-    //           table: table.clone(),
-    //           obj: key.obj.clone(),
-    //         },
-    //         data: msd_request::InsertData::Table(chan_table.clone()),
-    //       };
-
-    //       let (chan_request, _rx) = MsdRequest::insert(chan_request);
-
-    //       match self.tx.try_send(chan_request) {
-    //         Ok(_) => {
-    //           debug!(from=%key, to=table, "Sent chan insert request");
-    //         }
-    //         Err(e) => {
-    //           warn!("Failed to send chan insert request: {}", e);
-    //         }
-    //       }
-    //     }
-    //   }
-    //   None => {}
-    // }
     Ok(())
   }
 }

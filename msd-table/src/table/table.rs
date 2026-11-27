@@ -207,6 +207,11 @@ impl Table {
     &mut self.columns
   }
 
+  /// consume the table and return its columns
+  pub fn into_columns(self) -> Vec<Field> {
+    self.columns
+  }
+
   /// get table column by index
   /// returns None if the index is out of bounds
   pub fn column_by_index(&self, index: usize) -> Option<&Field> {
@@ -481,6 +486,13 @@ impl Table {
   /// If descending is true, sort in descending order, otherwise ascending.
   pub fn sort_by_pk(&mut self, descending: bool) {
     let pk_col_index = self.pk_column();
+    if self
+      .columns
+      .get(pk_col_index)
+      .is_some_and(|c| c.data.is_sorted(descending))
+    {
+      return;
+    }
     let indices = self.columns[pk_col_index].data.sorted_indices(descending);
     for col in self.columns.iter_mut() {
       col.data.sort_by_indices(&indices);
@@ -1406,7 +1418,7 @@ pub(crate) enum SkipVariant<'a> {
 }
 
 pub(crate) struct PosSliceReader<'a> {
-  slice: &'a [u8],
+  pub(crate) slice: &'a [u8],
 }
 
 impl<'a> PosSliceReader<'a> {
@@ -1456,7 +1468,7 @@ impl<'a> bincode_next::de::read::BorrowReader<'a> for PosSliceReader<'a> {
 }
 
 #[inline]
-fn skip_field_header<'de, D>(decoder: &mut D) -> Result<(), bincode_next::error::DecodeError>
+pub(crate) fn skip_field_header<'de, D>(decoder: &mut D) -> Result<(), bincode_next::error::DecodeError>
 where
   D: bincode_next::de::BorrowDecoder<'de, Context = ()>,
 {
@@ -1485,7 +1497,7 @@ where
 }
 
 #[inline]
-fn skip_series<'de, D>(decoder: &mut D) -> Result<usize, bincode_next::error::DecodeError>
+pub(crate) fn skip_series<'de, D>(decoder: &mut D) -> Result<usize, bincode_next::error::DecodeError>
 where
   D: bincode_next::de::BorrowDecoder<'de, Context = ()>,
 {
@@ -1586,153 +1598,6 @@ where
       variant,
     ),
   }
-}
-
-/// Lazily decodes individual column `Series` from a bincode-encoded `Table` buffer on demand.
-#[derive(Debug, Clone)]
-pub struct LazyChunk {
-  raw: Box<[u8]>,
-  series_offsets: Vec<u32>,
-  cols: Vec<Option<Series>>,
-  row_count: usize,
-  scanned: bool,
-}
-
-impl LazyChunk {
-  pub fn new(raw: Box<[u8]>) -> Self {
-    Self {
-      raw,
-      series_offsets: Vec::new(),
-      cols: Vec::new(),
-      row_count: 0,
-      scanned: false,
-    }
-  }
-
-  pub fn raw_bytes(&self) -> &[u8] {
-    &self.raw
-  }
-
-  fn ensure_scanned(&mut self) -> Result<(), TableError> {
-    if self.scanned {
-      return Ok(());
-    }
-    use bincode_next::Decode;
-    use bincode_next::de::Decoder;
-    let total_len = self.raw.len();
-    let reader = PosSliceReader::new(&self.raw);
-    let mut decoder =
-      bincode_next::de::DecoderImpl::new(reader, bincode_next::config::standard(), ());
-
-    decoder
-      .decode_struct_header(4)
-      .map_err(|e| TableError::DecodeError(e.to_string()))?;
-    let _version = u32::decode(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-    let col_count = decoder
-      .decode_slice_len()
-      .map_err(|e| TableError::DecodeError(e.to_string()))?;
-
-    self.series_offsets = Vec::with_capacity(col_count);
-    self.cols = vec![None; col_count];
-    let mut rows = 0usize;
-
-    for col_idx in 0..col_count {
-      skip_field_header(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-      let series_offset = total_len - decoder.reader().slice.len();
-      self.series_offsets.push(series_offset as u32);
-      let r = skip_series(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-      if col_idx == 0 {
-        rows = r;
-      }
-    }
-
-    self.row_count = rows;
-    self.scanned = true;
-    Ok(())
-  }
-
-  pub fn row_count(&mut self) -> Result<usize, TableError> {
-    self.ensure_scanned()?;
-    Ok(self.row_count)
-  }
-
-  pub fn get_col(&mut self, col_idx: usize) -> Result<&Series, TableError> {
-    self.ensure_scanned()?;
-    if col_idx >= self.cols.len() {
-      return Err(TableError::ColumnIndexOutOfBounds(col_idx, self.cols.len()));
-    }
-    if self.cols[col_idx].is_none() {
-      let offset = self.series_offsets[col_idx] as usize;
-      let (series, _): (Series, usize) =
-        bincode_next::decode_from_slice(&self.raw[offset..], bincode_next::config::standard())
-          .map_err(|e| TableError::DecodeError(e.to_string()))?;
-      self.cols[col_idx] = Some(series);
-    }
-    Ok(self.cols[col_idx].as_ref().unwrap())
-  }
-
-  pub fn decode_full_table(&self) -> Result<Table, TableError> {
-    let (table, _): (Table, usize) =
-      bincode_next::decode_from_slice(&self.raw, bincode_next::config::standard())
-        .map_err(|e| TableError::DecodeError(e.to_string()))?;
-    Ok(table)
-  }
-}
-
-/// Decodes only the requested column `Series` (at `col_indices`) from a borrowed bincode-encoded `Table` buffer.
-pub fn decode_projected_series(
-  raw: &[u8],
-  col_indices: &[usize],
-) -> Result<(usize, Vec<Series>), TableError> {
-  use bincode_next::Decode;
-  use bincode_next::de::Decoder;
-
-  let reader = PosSliceReader::new(raw);
-  let mut decoder =
-    bincode_next::de::DecoderImpl::new(reader, bincode_next::config::standard(), ());
-
-  decoder
-    .decode_struct_header(4)
-    .map_err(|e| TableError::DecodeError(e.to_string()))?;
-  let _version = u32::decode(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-  let col_count = decoder
-    .decode_slice_len()
-    .map_err(|e| TableError::DecodeError(e.to_string()))?;
-
-  let max_col = col_indices.iter().copied().max().unwrap_or(0);
-  let mut decoded_cols: Vec<Option<Series>> = (0..col_indices.len()).map(|_| None).collect();
-  let mut rows = 0usize;
-
-  for col_idx in 0..col_count {
-    skip_field_header(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-    if let Some(first_pos) = col_indices.iter().position(|&c| c == col_idx) {
-      let s = Series::decode(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-      if col_idx == 0 {
-        rows = s.len();
-      }
-      for (pos, &c) in col_indices.iter().enumerate().skip(first_pos + 1) {
-        if c == col_idx {
-          decoded_cols[pos] = Some(s.clone());
-        }
-      }
-      decoded_cols[first_pos] = Some(s);
-    } else {
-      let r = skip_series(&mut decoder).map_err(|e| TableError::DecodeError(e.to_string()))?;
-      if col_idx == 0 {
-        rows = r;
-      }
-    }
-    if col_idx >= max_col {
-      break;
-    }
-  }
-
-  let mut out = Vec::with_capacity(col_indices.len());
-  for (i, opt) in decoded_cols.into_iter().enumerate() {
-    let s = opt.ok_or_else(|| TableError::ColumnIndexOutOfBounds(col_indices[i], col_count))?;
-    out.push(s);
-  }
-  Ok((rows, out))
 }
 
 #[cfg(test)]

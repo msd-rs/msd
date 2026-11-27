@@ -947,3 +947,667 @@ async fn test_query_multi_ts_columns() -> Result<()> {
 
   Ok(())
 }
+
+#[tokio::test]
+async fn test_v1_backward_compatibility() -> Result<()> {
+  use msd_db::DbBinary;
+  use msd_db::index::IndexItem;
+  use msd_request::Key;
+  use msd_store::MsdStore;
+  use msd_table::{Field, is_chunk_v2};
+
+  let path = TempDirBuilder::new().prefix("msd_v1_compat_").tempdir()?;
+  let schema = table!(
+    {name: "ts", kind: datetime},
+    {name: "expire_ts", kind: datetime},
+    {name: "v1", kind: f64},
+    {name: "v2", kind: f64},
+  )
+  .replace_metadata([("chunkSize", v!(2u32))]);
+
+  {
+    let db = init_db(path.path(), false, "compat_t", schema.clone()).await?;
+    db.shutdown().await;
+  }
+
+  // Write legacy V1 Table chunks directly into RocksDB
+  let base_ts = parse_datetime("2024-01-01")?;
+  let day_us = ONE_DAY * 1_000_000;
+  {
+    let store = RocksDbStore::new(path.path())?;
+    let mut c0 = schema.to_empty();
+    c0.push_row(vec![
+      Variant::DateTime(base_ts),
+      Variant::DateTime(base_ts + 10 * day_us),
+      Variant::Float64(1.0),
+      Variant::Float64(10.0),
+    ])?;
+    c0.push_row(vec![
+      Variant::DateTime(base_ts + day_us),
+      Variant::DateTime(base_ts + 20 * day_us),
+      Variant::Float64(2.0),
+      Variant::Float64(20.0),
+    ])?;
+
+    let mut c1 = schema.to_empty();
+    c1.push_row(vec![
+      Variant::DateTime(base_ts + 2 * day_us),
+      Variant::DateTime(base_ts + 30 * day_us),
+      Variant::Float64(3.0),
+      Variant::Float64(30.0),
+    ])?;
+
+    let c0_bytes = DbBinary::to_bytes(&c0)?;
+    let c1_bytes = DbBinary::to_bytes(&c1)?;
+    assert!(!is_chunk_v2(&c0_bytes));
+    assert!(!is_chunk_v2(&c1_bytes));
+
+    let index = vec![
+      IndexItem {
+        start: base_ts,
+        end: base_ts + day_us,
+        count: 2,
+      },
+      IndexItem {
+        start: base_ts + 2 * day_us,
+        end: base_ts + 2 * day_us,
+        count: 1,
+      },
+    ];
+    store.put(Key::new_index("OBJ1"), DbBinary::to_bytes(&index)?, "compat_t", None)?;
+    store.put(Key::new_data("OBJ1", 0), c0_bytes, "compat_t", None)?;
+    store.put(Key::new_data("OBJ1", 1), c1_bytes, "compat_t", None)?;
+  }
+
+  // Reopen MsdDb and verify V1 reads (both normal and ts_filters) + V2 upgrade on write
+  {
+    let db = create_db(path.path()).await?;
+
+    let sql = "SELECT v2 FROM compat_t WHERE obj = 'OBJ1'";
+    let q = match msd_request::sql_to_request(sql)?.remove(0) {
+      msd_request::SqlRequest::Query(q) => q,
+      _ => unreachable!(),
+    };
+    let (req, rx) = MsdRequest::query(q);
+    db.request(req).await?;
+    let res = rx.await??;
+    assert_eq!(res.row_count(), 3);
+    assert_eq!(res.column("v2").unwrap().data.get_float64().unwrap(), &[10.0, 20.0, 30.0]);
+
+    let sql_f = "SELECT v1 FROM compat_t WHERE obj = 'OBJ1' AND expire_ts >= '2024-01-21'";
+    let q_f = match msd_request::sql_to_request(sql_f)?.remove(0) {
+      msd_request::SqlRequest::Query(q) => q,
+      _ => unreachable!(),
+    };
+    let (req, rx) = MsdRequest::query(q_f);
+    db.request(req).await?;
+    let res_f = rx.await??;
+    assert_eq!(res_f.row_count(), 2);
+    assert_eq!(res_f.column("v1").unwrap().data.get_float64().unwrap(), &[2.0, 3.0]);
+
+    // Insert a new row -> materializes V1 last chunk and writes V2 on shutdown
+    let ins = InsertRequest {
+      key: RequestKey::new("compat_t", "OBJ1"),
+      data: InsertData::Columns(vec![
+        Series::DateTime(vec![base_ts + 3 * day_us]),
+        Series::DateTime(vec![base_ts + 40 * day_us]),
+        Series::Float64(vec![4.0]),
+        Series::Float64(vec![40.0]),
+      ]),
+      truncate: None,
+    };
+    let mut reqs = ins.to_table(&schema)?;
+    let (req, rx) = MsdRequest::insert(reqs.remove(0));
+    db.request(req).await?;
+    let _ = rx.await??;
+    db.shutdown().await;
+  }
+
+  // Reopen again and verify chunk 1 is now Chunk V2 and all 4 rows are intact
+  {
+    let db = create_db(path.path()).await?;
+    let raw_c1 = db.store().get(Key::new_data("OBJ1", 1), "compat_t")?.unwrap();
+    assert!(is_chunk_v2(&raw_c1));
+
+    let tbl = do_query(&db, "compat_t", "OBJ1").await?;
+    assert_eq!(tbl.row_count(), 4);
+    assert_eq!(
+      tbl.column("v1").unwrap().data.get_float64().unwrap(),
+      &[1.0, 2.0, 3.0, 4.0]
+    );
+    let _ = Field::new("x", msd_table::DataType::Null, 0);
+  }
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn test_wide_table_grouped_lifecycle() -> Result<()> {
+  use msd_store::MsdStore;
+  use msd_table::{DataType, Field};
+
+  // Test both pk_col = 0 and non-zero pk_col = 2
+  for pk_pos in [0usize, 2usize] {
+    let path = TempDirBuilder::new().prefix("msd_wide_grp_").tempdir()?;
+    let col_count = 1024usize;
+    let mut fields = Vec::with_capacity(col_count);
+    let mut data_idx = 0usize;
+    for i in 0..col_count {
+      if i == pk_pos {
+        let mut f = Field::new("ts", DataType::DateTime, 0);
+        f.add_metadata("primary_key".to_string(), v!(true));
+        fields.push(f);
+      } else if i == pk_pos + 1 {
+        fields.push(Field::new("expire_ts", DataType::DateTime, 0));
+      } else {
+        fields.push(Field::new(format!("f{:04}", data_idx), DataType::Float64, 0));
+        data_idx += 1;
+      }
+    }
+    let schema = Table::from_columns(fields)
+      .replace_metadata([("chunkSize", v!(20u32)), ("groupSize", v!(64u32))]);
+
+    let base_ts = parse_datetime("2024-01-01")?;
+    let day_us = ONE_DAY * 1_000_000;
+    let rows = 55usize;
+
+    {
+      let db = init_db(path.path(), false, "wide_t", schema.clone()).await?;
+
+      for obj in ["OBJ_A", "OBJ_B"] {
+        let mut cols = Vec::with_capacity(col_count);
+        let mut d_idx = 0usize;
+        for i in 0..col_count {
+          if i == pk_pos {
+            cols.push(Series::DateTime(
+              (0..rows).map(|r| base_ts + (r as i64) * 2 * day_us).collect(),
+            ));
+          } else if i == pk_pos + 1 {
+            cols.push(Series::DateTime(
+              (0..rows)
+                .map(|r| base_ts + (r as i64 + 100) * day_us)
+                .collect(),
+            ));
+          } else {
+            let cur = d_idx;
+            cols.push(Series::Float64(
+              (0..rows).map(|r| (cur * 1000 + r) as f64).collect(),
+            ));
+            d_idx += 1;
+          }
+        }
+        let req = InsertRequest {
+          key: RequestKey::new("wide_t", obj),
+          data: InsertData::Columns(cols),
+          truncate: None,
+        };
+        let mut reqs = req.to_table(&schema)?;
+        let (mreq, rx) = MsdRequest::insert(reqs.remove(0));
+        db.request(mreq).await?;
+        let _ = rx.await??;
+      }
+      db.shutdown().await;
+    }
+
+    // Reopen from disk to test lazy grouped cold & warm reads + historical partial update
+    {
+      let db = create_db(path.path()).await?;
+
+      // 1. Projected query across multiple groups, limit -8 (crosses chunk 2 -> chunk 1)
+      let sql = "SELECT f0000, f0070, f0500, f1000 FROM wide_t WHERE obj = 'OBJ_A' LIMIT -8";
+      let q = match msd_request::sql_to_request(sql)?.remove(0) {
+        msd_request::SqlRequest::Query(q) => q,
+        _ => unreachable!(),
+      };
+      let (mreq, rx) = MsdRequest::query(q.clone());
+      db.request(mreq).await?;
+      let res = rx.await??;
+      assert_eq!(res.column_count(), 5);
+      assert_eq!(res.row_count(), 8);
+      let f1000 = res.column("f1000").unwrap().data.get_float64().unwrap();
+      let expected_tail: Vec<f64> = (47..55).map(|r| (1000 * 1000 + r) as f64).collect();
+      assert_eq!(f1000, expected_tail.as_slice());
+
+      // Warm query hit
+      let (mreq2, rx2) = MsdRequest::query(q);
+      db.request(mreq2).await?;
+      let res2 = rx2.await??;
+      assert_eq!(res2.column("f1000").unwrap().data.get_float64().unwrap(), expected_tail.as_slice());
+
+      // 2. Query with ts_filters + date_range + ascending=false + limit>0
+      let sql_f = "SELECT f0000, f0900 FROM wide_t WHERE obj = 'OBJ_A' AND ts >= '2024-01-11' AND expire_ts >= '2024-05-01' ORDER BY ts DESC LIMIT 5";
+      let q_f = match msd_request::sql_to_request(sql_f)?.remove(0) {
+        msd_request::SqlRequest::Query(q) => q,
+        _ => unreachable!(),
+      };
+      let (mreq, rx) = MsdRequest::query(q_f);
+      db.request(mreq).await?;
+      let res_f = rx.await??;
+      assert_eq!(res_f.row_count(), 5);
+      let f0900 = res_f.column("f0900").unwrap().data.get_float64().unwrap();
+      assert_eq!(
+        f0900,
+        &[
+          (900 * 1000 + 54) as f64,
+          (900 * 1000 + 53) as f64,
+          (900 * 1000 + 52) as f64,
+          (900 * 1000 + 51) as f64,
+          (900 * 1000 + 50) as f64,
+        ]
+      );
+
+      // 3. Historical chunk partial overwrite (row 5 in chunk 0) + non-existent pk skipped
+      let mut upd_cols = Vec::with_capacity(col_count);
+      for i in 0..col_count {
+        if i == pk_pos {
+          upd_cols.push(Series::DateTime(vec![
+            base_ts + 5 * 2 * day_us,
+            base_ts + 5 * 2 * day_us + day_us, // gap -> non-existent
+          ]));
+        } else if i == pk_pos + 1 {
+          upd_cols.push(Series::DateTime(vec![0, 0]));
+        } else {
+          // Only modify f0900 (set others to NaN which is_empty() skips)
+          let val = if (i < pk_pos && i == 900) || (i > pk_pos + 1 && i - 2 == 900) {
+            -777.0
+          } else {
+            f64::NAN
+          };
+          upd_cols.push(Series::Float64(vec![val, 999.0]));
+        }
+      }
+      let upd_req = InsertRequest {
+        key: RequestKey::new("wide_t", "OBJ_A"),
+        data: InsertData::Columns(upd_cols),
+        truncate: None,
+      };
+      let mut reqs = upd_req.to_table(&schema)?;
+      let (mreq, rx) = MsdRequest::insert(reqs.remove(0));
+      db.request(mreq).await?;
+      let _ = rx.await??;
+
+      let sql_chk = "SELECT f0000, f0900 FROM wide_t WHERE obj = 'OBJ_A' LIMIT 10";
+      let q_chk = match msd_request::sql_to_request(sql_chk)?.remove(0) {
+        msd_request::SqlRequest::Query(q) => q,
+        _ => unreachable!(),
+      };
+      let (mreq, rx) = MsdRequest::query(q_chk);
+      db.request(mreq).await?;
+      let res_chk = rx.await??;
+      assert_eq!(res_chk.column("f0900").unwrap().data.get_float64().unwrap()[5], -777.0);
+      assert_eq!(res_chk.column("f0000").unwrap().data.get_float64().unwrap()[5], 5.0);
+
+      // 4. Cold delete OBJ_B (never queried/loaded in this db instance) & hot delete OBJ_A
+      do_delete(&db, "wide_t", "OBJ_B").await?;
+      do_delete(&db, "wide_t", "OBJ_A").await?;
+      // Ensure worker processed deletes via query
+      let q_after = do_query(&db, "wide_t", "OBJ_A").await?;
+      assert_eq!(q_after.row_count(), 0);
+
+      let mut remaining_keys = 0usize;
+      db.store().prefix_with(b"", None, "wide_t", false, |_k, _v| {
+        remaining_keys += 1;
+        true
+      })?;
+      assert_eq!(remaining_keys, 0, "all grouped keys and index keys must be deleted");
+
+      db.shutdown().await;
+    }
+  }
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn test_group_size_case_insensitive_and_auto() -> Result<()> {
+  use msd_table::{DataType, Field};
+
+  let path = TempDirBuilder::new().prefix("msd_auto_grp_").tempdir()?;
+  let db = create_db(path.path()).await?;
+
+  // 1. SQL case-insensitive groupSize
+  for (tbl_name, opt) in [
+    ("t_gs1", "groupsize = 16"),
+    ("t_gs2", "GROUPSIZE = 32"),
+  ] {
+    let sql = format!(
+      "CREATE TABLE {} (ts DATETIME, a DOUBLE) WITH (chunkSize = 10, {});",
+      tbl_name, opt
+    );
+    let mut reqs = msd_request::sql_to_request(&sql)?;
+    if let msd_request::SqlRequest::CreateTable(name, table) = reqs.remove(0) {
+      db.request(MsdRequest::create_table(name, table)).await?;
+    }
+    let s = db.get_schema_arc(tbl_name)?;
+    let expected = if tbl_name == "t_gs1" { 16 } else { 32 };
+    assert_eq!(s.group_size, expected);
+    assert_eq!(s.table.get_table_meta("groupSize"), Some(&v!(expected as u32)));
+  }
+
+  // 2. Auto groupSize for > 128 columns when omitted
+  let fields_150: Vec<Field> = (0..150)
+    .map(|i| {
+      if i == 0 {
+        Field::new("ts", DataType::DateTime, 0)
+      } else {
+        Field::new(format!("c{}", i), DataType::Float64, 0)
+      }
+    })
+    .collect();
+  let t_auto = Table::from_columns(fields_150.clone());
+  db.request(MsdRequest::create_table("t_auto", t_auto)).await?;
+  let s_auto = db.get_schema_arc("t_auto")?;
+  assert_eq!(s_auto.group_size, 64);
+  assert!(s_auto.is_grouped());
+  assert_eq!(s_auto.table.get_table_meta("groupSize"), Some(&v!(64u32)));
+
+  // 3. Explicit groupSize = 0 disables auto grouping even for > 128 columns
+  let t_disabled = Table::from_columns(fields_150).replace_metadata([("groupSize", v!(0u32))]);
+  db.request(MsdRequest::create_table("t_disabled", t_disabled)).await?;
+  let s_disabled = db.get_schema_arc("t_disabled")?;
+  assert_eq!(s_disabled.group_size, 0);
+  assert!(!s_disabled.is_grouped());
+
+  // 4. KV table rejects non-zero groupSize
+  let kv_t = table!({name: "k", kind: string}, {name: "v", kind: string})
+    .with_metadata([("groupSize".to_string(), v!(16u32))].into_iter().collect());
+  let mut kv_t = kv_t;
+  kv_t.set_is_kv(true);
+  assert!(db.request(MsdRequest::create_table("kv_bad", kv_t)).await.is_err());
+
+  db.shutdown().await;
+  Ok(())
+}
+
+#[tokio::test]
+async fn test_flush_idempotency() -> Result<()> {
+  use msd_db::request::Broadcast;
+  use msd_request::Key;
+  use msd_store::MsdStore;
+
+  let path = TempDirBuilder::new().prefix("msd_flush_idem_").tempdir()?;
+  let schema = create_table();
+  let db = init_db(path.path(), false, "kline1d", schema.clone()).await?;
+
+  insert_data(&db, "kline1d", "SH600000", 5, "2024-01-01", ONE_DAY).await?;
+
+  // First flush writes data to store and clears dirty
+  db.request(MsdRequest::Broadcast(Broadcast::Flush)).await?;
+  // Wait for worker to process Flush by issuing a query
+  let _ = do_query(&db, "kline1d", "SH600000").await?;
+
+  let data_key = Key::new_data("SH600000", 0);
+  let orig = db.store().get(&data_key, "kline1d")?.expect("chunk must exist after flush");
+  assert!(!orig.is_empty());
+
+  // Replace stored bytes with a marker; a second Flush must NOT overwrite it because dirty == false
+  let marker = b"SENTINEL_NO_REWRITE".to_vec();
+  db.store().put(&data_key, marker.clone(), "kline1d", None)?;
+
+  db.request(MsdRequest::Broadcast(Broadcast::Flush)).await?;
+  let _ = do_query(&db, "kline1d", "SH600000").await?;
+
+  let after = db.store().get(&data_key, "kline1d")?.unwrap();
+  assert_eq!(after, marker, "second flush must not rewrite unchanged cache");
+
+  // Restore original bytes so shutdown (clean) succeeds
+  db.store().put(&data_key, orig, "kline1d", None)?;
+  db.shutdown().await;
+  Ok(())
+}
+
+#[tokio::test]
+async fn test_bounded_cache_eviction_and_reload() -> Result<()> {
+  use msd_db::request::Broadcast;
+  use msd_table::{DataType, Field};
+
+  let path = TempDirBuilder::new().prefix("msd_bounded_cache_").tempdir()?;
+  let col_count = 256usize;
+  let mut fields = Vec::with_capacity(col_count);
+  fields.push(Field::new("ts", DataType::DateTime, 0));
+  for c in 1..col_count {
+    fields.push(Field::new(format!("f{:03}", c), DataType::Float64, 0));
+  }
+  let schema = Table::from_columns(fields)
+    .replace_metadata([("chunkSize", v!(10u32)), ("groupSize", v!(32u32))]);
+
+  let s = RocksDbStore::new(path.path())?;
+  let db = MsdDb::new(
+    s,
+    MsdDbOptions {
+      worker_count: 1,
+      refresh_interval: 0,
+      max_cache_bytes: 256 * 1024, // 256 KB strict budget
+    },
+  )
+  .await?;
+  db.request(MsdRequest::create_table("bounded_t", schema.clone()))
+    .await?;
+
+  let base_ts = parse_datetime("2024-01-01")?;
+  let day_us = ONE_DAY * 1_000_000;
+  let obj_count = 30usize;
+  let rows = 25usize; // 3 chunks per object (10, 10, 5)
+
+  // Write 30 objects x 25 rows x 256 cols (> 1.5 MB raw, well over 256 KB budget -> triggers Tier 4 dirty flush+demote)
+  for o in 0..obj_count {
+    let mut cols = Vec::with_capacity(col_count);
+    cols.push(Series::DateTime(
+      (0..rows).map(|r| base_ts + (r as i64) * day_us).collect(),
+    ));
+    for c in 1..col_count {
+      cols.push(Series::Float64(
+        (0..rows).map(|r| (o * 1000 + c * 10 + r) as f64).collect(),
+      ));
+    }
+    let req = InsertRequest {
+      key: RequestKey::new("bounded_t", format!("OBJ{:03}", o)),
+      data: InsertData::Columns(cols),
+      truncate: None,
+    };
+    let mut reqs = req.to_table(&schema)?;
+    let (mreq, rx) = MsdRequest::insert(reqs.remove(0));
+    db.request(mreq).await?;
+    let _ = rx.await??;
+  }
+
+  db.request(MsdRequest::Broadcast(Broadcast::Flush)).await?;
+
+  // Query LIMIT -8 (crosses chunk 2 -> chunk 1, populates lazy_prev and triggers Tier 1/2/3 eviction)
+  let sql = "SELECT f001, f040, f150, f255 FROM bounded_t LIMIT -8";
+  let q_template = match msd_request::sql_to_request(sql)?.remove(0) {
+    msd_request::SqlRequest::Query(q) => q,
+    _ => unreachable!(),
+  };
+
+  for pass in 0..2 {
+    for o in 0..obj_count {
+      let mut q = q_template.clone();
+      q.key.obj = format!("OBJ{:03}", o).into();
+      let (mreq, rx) = MsdRequest::query(q);
+      db.request(mreq).await?;
+      let res = rx.await??;
+      assert_eq!(res.row_count(), 8, "pass {} obj {}", pass, o);
+      assert_eq!(res.column_count(), 5);
+      let expected_f255: Vec<f64> = (17..25).map(|r| (o * 1000 + 255 * 10 + r) as f64).collect();
+      assert_eq!(
+        res.column("f255").unwrap().data.get_float64().unwrap(),
+        expected_f255.as_slice(),
+        "pass {} obj {}",
+        pass,
+        o
+      );
+      let expected_f040: Vec<f64> = (17..25).map(|r| (o * 1000 + 40 * 10 + r) as f64).collect();
+      assert_eq!(
+        res.column("f040").unwrap().data.get_float64().unwrap(),
+        expected_f040.as_slice()
+      );
+    }
+  }
+
+  db.shutdown().await;
+  Ok(())
+}
+
+#[ignore]
+#[tokio::test]
+async fn bench_wide_table() -> Result<()> {
+  use msd_table::{DataType, Field};
+  use std::time::Instant;
+
+  let db_root = std::env::var("MSD_DB_PATH").unwrap_or_else(|_| {
+    let env_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.env");
+    std::fs::read_to_string(env_path)
+      .ok()
+      .and_then(|s| {
+        s.lines()
+          .find_map(|l| l.trim().strip_prefix("MSD_DB_PATH=").map(|v| v.to_string()))
+      })
+      .unwrap_or_else(|| "/tmp/msd_store_test_db/".to_string())
+  });
+  let db_path = Path::new(&db_root);
+  if db_path.exists() {
+    std::fs::remove_dir_all(db_path)?;
+  }
+  std::fs::create_dir_all(db_path)?;
+
+  fn dir_size_bytes(p: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(p) {
+      for entry in entries.flatten() {
+        let ep = entry.path();
+        if ep.is_dir() {
+          total += dir_size_bytes(&ep);
+        } else if let Ok(meta) = entry.metadata() {
+          total += meta.len();
+        }
+      }
+    }
+    total
+  }
+
+  let col_count = 1200usize;
+  let obj_count = 300usize;
+  let row_count = 100usize;
+  let chunk_size = 50u32;
+
+  let mut fields = Vec::with_capacity(col_count);
+  fields.push(Field::new("ts", DataType::DateTime, 0));
+  for c in 1..col_count {
+    fields.push(Field::new(format!("f{:04}", c), DataType::Float64, 0));
+  }
+  let base_schema = Table::from_columns(fields);
+  let base_ts = parse_datetime("2024-01-01")?;
+  let day_us = ONE_DAY * 1_000_000;
+
+  let ts_series = Series::DateTime((0..row_count).map(|r| base_ts + (r as i64) * day_us).collect());
+
+  for (mode_name, group_size) in [("ungrouped_v2", 0u32), ("grouped_64_v2", 64u32)] {
+    let mode_path = db_path.join(mode_name);
+    let schema = base_schema
+      .clone()
+      .replace_metadata([("chunkSize", v!(chunk_size)), ("groupSize", v!(group_size))]);
+
+    let t_write = Instant::now();
+    {
+      let s = RocksDbStore::new(&mode_path)?;
+      let db = MsdDb::new(
+        s,
+        MsdDbOptions {
+          worker_count: 8,
+          refresh_interval: 0,
+          ..Default::default()
+        },
+      )
+      .await?;
+      db.request(MsdRequest::create_table("wide_bench", schema.clone()))
+        .await?;
+
+      for o in 0..obj_count {
+        let mut cols = Vec::with_capacity(col_count);
+        cols.push(ts_series.clone());
+        for c in 1..col_count {
+          cols.push(Series::Float64(
+            (0..row_count)
+              .map(|r| (o * 10000 + c * 100 + r) as f64)
+              .collect(),
+          ));
+        }
+        let req = InsertRequest {
+          key: RequestKey::new("wide_bench", format!("OBJ{:04}", o)),
+          data: InsertData::Columns(cols),
+          truncate: None,
+        };
+        let mut reqs = req.to_table(&schema)?;
+        let (mreq, rx) = MsdRequest::insert(reqs.remove(0));
+        db.request(mreq).await?;
+        let _ = rx.await??;
+      }
+      db.shutdown().await;
+    }
+    let write_elapsed = t_write.elapsed();
+    let disk_bytes = dir_size_bytes(&mode_path);
+    assert!(
+      dir_size_bytes(db_path) < 10 * 1024 * 1024 * 1024,
+      "benchmark exceeded 10GB limit"
+    );
+
+    // Cold & Warm BatchQueryFrame for 6 columns, limit -8
+    let objects: Vec<smol_str::SmolStr> =
+      (0..obj_count).map(|o| format!("OBJ{:04}", o).into()).collect();
+    let sql = "SELECT f0001, f0120, f0450, f0800, f1199 FROM wide_bench LIMIT -8";
+    let q_req = match msd_request::sql_to_request(sql)?.remove(0) {
+      msd_request::SqlRequest::Query(q) => q,
+      _ => unreachable!(),
+    };
+
+    let s = RocksDbStore::new(&mode_path)?;
+    let db = MsdDb::new(
+      s,
+      MsdDbOptions {
+        worker_count: 8,
+        refresh_interval: 0,
+        ..Default::default()
+      },
+    )
+    .await?;
+
+    let t_cold = Instant::now();
+    let rxs = db.query_batch_frames(&q_req, objects.clone())?;
+    let mut cold_bytes = 0usize;
+    for rx in rxs {
+      cold_bytes += rx.await??.len();
+    }
+    let cold_elapsed = t_cold.elapsed();
+
+    let t_warm = Instant::now();
+    let rxs = db.query_batch_frames(&q_req, objects)?;
+    let mut warm_bytes = 0usize;
+    for rx in rxs {
+      warm_bytes += rx.await??.len();
+    }
+    let warm_elapsed = t_warm.elapsed();
+
+    println!(
+      "[{}] write={:?}, disk={:.2} MB, cold={:?} ({} B), warm={:?} ({} B)",
+      mode_name,
+      write_elapsed,
+      disk_bytes as f64 / (1024.0 * 1024.0),
+      cold_elapsed,
+      cold_bytes,
+      warm_elapsed,
+      warm_bytes
+    );
+
+    db.shutdown().await;
+  }
+
+  let total_bytes = dir_size_bytes(db_path);
+  println!(
+    "Total benchmark disk usage under {}: {:.2} MB",
+    db_path.display(),
+    total_bytes as f64 / (1024.0 * 1024.0)
+  );
+  assert!(total_bytes < 10 * 1024 * 1024 * 1024);
+  Ok(())
+}

@@ -483,3 +483,24 @@ fn test_sql_to_request_semicolon_in_string() -> Result<()> {
   }
   Ok(())
 }
+
+#[test]
+fn test_sql_parse_group_size_case_insensitive() -> Result<()> {
+  for opt in ["groupSize = 32", "groupsize = 32", "GROUPSIZE = 32"] {
+    let sql = format!(
+      "CREATE TABLE wide_t (ts DATETIME, f1 DOUBLE) WITH (chunkSize = 50, {});",
+      opt
+    );
+    let req = super::sql_to_request(&sql)?;
+    assert_eq!(req.len(), 1);
+    match &req[0] {
+      super::SqlRequest::CreateTable(name, table) => {
+        assert_eq!(name, "wide_t");
+        assert_eq!(table.get_table_meta("chunkSize"), Some(&Variant::UInt32(50)));
+        assert_eq!(table.get_table_meta("groupSize"), Some(&Variant::UInt32(32)));
+      }
+      _ => panic!("Expected CreateTable request"),
+    }
+  }
+  Ok(())
+}

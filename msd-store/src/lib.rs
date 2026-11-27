@@ -8,6 +8,14 @@ pub mod store_rocksdb;
 
 pub use errors::StoreError;
 
+/// Operation in an atomic store write batch.
+#[derive(Debug, Clone, Copy)]
+pub enum StoreBatchOp<'a> {
+  Put { key: &'a [u8], value: &'a [u8] },
+  Delete { key: &'a [u8] },
+  DeleteRange { start: &'a [u8], end: &'a [u8] },
+}
+
 /// Trait for the low-level storage engine of `msd`.
 pub trait MsdStore {
   /// get a value named `key` in `table`
@@ -42,6 +50,41 @@ pub trait MsdStore {
   ) -> Result<(), StoreError>;
   /// delete a value named `key` in `table`
   fn delete<K: AsRef<[u8]>>(&self, key: K, table: &str) -> Result<(), StoreError>;
+  /// Atomically apply a batch of operations on `table`.
+  fn write_batch(&self, table: &str, ops: &[StoreBatchOp<'_>]) -> Result<(), StoreError> {
+    for op in ops {
+      match op {
+        StoreBatchOp::Put { key, value } => self.put(key, *value, table, None)?,
+        StoreBatchOp::Delete { key } => self.delete(key, table)?,
+        StoreBatchOp::DeleteRange { start, end } => {
+          let mut keys = Vec::new();
+          self.prefix_with(*start, Some(0), table, false, |k, _| {
+            if k >= *end {
+              return false;
+            }
+            keys.push(k.to_vec());
+            true
+          })?;
+          for k in keys {
+            self.delete(k, table)?;
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+  /// Batch point-lookup for multiple keys in `table`.
+  fn multi_get<K: AsRef<[u8]>>(
+    &self,
+    keys: &[K],
+    table: &str,
+  ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+      out.push(self.get(key, table)?);
+    }
+    Ok(out)
+  }
   /// seek to the first key in `table`, then iterate over all keys with the same prefix
   /// and call `f` for each key-value pair. If `f` returns false, stop iterating.
   ///

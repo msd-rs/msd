@@ -3,20 +3,26 @@
 
 use std::{path::Path, sync::Arc};
 
-use crate::MsdStore;
+use crate::{MsdStore, StoreBatchOp};
 pub use crate::StoreError;
 use rocksdb::{
-  BoundColumnFamily, Cache, ColumnFamilyDescriptor, DB, DBCompressionType, Direction, Env,
-  IteratorMode, Options, WriteBatch,
+  BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DB, DBCompressionType,
+  Direction, Env, IteratorMode, Options, WriteBatch,
 };
 use time::OffsetDateTime;
 use tracing::warn;
 
 const TTL_CF: &'static str = "__TTL__";
 
-#[derive(Debug)]
 pub struct RocksDbStore {
   db: rocksdb::DB,
+  block_cache: Cache,
+}
+
+impl std::fmt::Debug for RocksDbStore {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RocksDbStore").field("db", &self.db).finish()
+  }
 }
 
 fn safe_utf8(s: &[u8]) -> &str {
@@ -24,43 +30,56 @@ fn safe_utf8(s: &[u8]) -> &str {
 }
 
 impl RocksDbStore {
+  fn build_cf_options(block_cache: &Cache) -> Options {
+    let mut bbt = BlockBasedOptions::default();
+    bbt.set_block_cache(block_cache);
+    bbt.set_bloom_filter(10.0, false);
+
+    let mut opts = Options::default();
+    opts.set_block_based_table_factory(&bbt);
+    opts.set_enable_blob_files(true);
+    opts.set_min_blob_size(64 * 1024);
+    opts.set_blob_compression_type(DBCompressionType::Lz4);
+    opts.set_compression_type(DBCompressionType::Lz4);
+    opts.set_compression_per_level(&[
+      DBCompressionType::None,
+      DBCompressionType::None,
+      DBCompressionType::None,
+      DBCompressionType::None,
+      DBCompressionType::None,
+      DBCompressionType::Lz4,
+      DBCompressionType::Zstd,
+    ]);
+    opts
+  }
+
   pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, StoreError> {
+    let block_cache = Cache::new_lru_cache(256 * 1024 * 1024);
     let (opts, cfs) = rocksdb::Options::load_latest(
       path.as_ref(),
       Env::new()?,
       true,
-      Cache::new_lru_cache(256 * 1024 * 1024),
+      block_cache.clone(),
     )
     .unwrap_or_else(|_e| {
       // create a new options and column families if the database does not exist
-      let mut opts = Options::default();
+      let mut opts = Self::build_cf_options(&block_cache);
       opts.create_if_missing(true);
       opts.create_missing_column_families(true);
-      opts.set_enable_blob_files(true);
-      opts.set_compression_type(DBCompressionType::Lz4);
-      opts.set_compression_per_level(&[
-        DBCompressionType::None,
-        DBCompressionType::None,
-        DBCompressionType::None,
-        DBCompressionType::None,
-        DBCompressionType::None,
-        DBCompressionType::Lz4,
-        DBCompressionType::Zstd,
-      ]);
       opts.set_max_background_jobs(4);
 
       (
         opts,
         vec![TTL_CF]
           .iter()
-          .map(|&cf| ColumnFamilyDescriptor::new(cf, Options::default()))
+          .map(|&cf| ColumnFamilyDescriptor::new(cf, Self::build_cf_options(&block_cache)))
           .collect(),
       )
     });
 
     let db = DB::open_cf_descriptors(&opts, path, cfs).map_err(|e| StoreError::from(e))?;
 
-    Ok(Self { db })
+    Ok(Self { db, block_cache })
   }
 
   fn cf_handle(&self, name: &str) -> Result<Arc<BoundColumnFamily<'_>>, StoreError> {
@@ -154,6 +173,41 @@ impl MsdStore for RocksDbStore {
     self.db.delete_cf(&cf, key).map_err(StoreError::from)
   }
 
+  fn write_batch(&self, table: &str, ops: &[StoreBatchOp<'_>]) -> Result<(), StoreError> {
+    if ops.is_empty() {
+      return Ok(());
+    }
+    let cf = self.cf_handle(table)?;
+    let mut batch = WriteBatch::default();
+    for op in ops {
+      match op {
+        StoreBatchOp::Put { key, value } => batch.put_cf(&cf, *key, *value),
+        StoreBatchOp::Delete { key } => batch.delete_cf(&cf, *key),
+        StoreBatchOp::DeleteRange { start, end } => batch.delete_range_cf(&cf, *start, *end),
+      }
+    }
+    self.db.write(batch).map_err(StoreError::from)
+  }
+
+  fn multi_get<K: AsRef<[u8]>>(
+    &self,
+    keys: &[K],
+    table: &str,
+  ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+    if keys.is_empty() {
+      return Ok(Vec::new());
+    }
+    let cf = self.cf_handle(table)?;
+    let results = self
+      .db
+      .multi_get_cf(keys.iter().map(|k| (&cf, k.as_ref())));
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+      out.push(res.map_err(StoreError::from)?);
+    }
+    Ok(out)
+  }
+
   fn prefix_with<K: AsRef<[u8]>, F: FnMut(&[u8], &[u8]) -> bool>(
     &self,
     start_from: K,
@@ -202,9 +256,10 @@ impl MsdStore for RocksDbStore {
     if self.db.cf_handle(name).is_some() {
       return Ok(false);
     }
+    let cf_opts = Self::build_cf_options(&self.block_cache);
     self
       .db
-      .create_cf(name, &Options::default())
+      .create_cf(name, &cf_opts)
       .map_err(|e| StoreError::from(e))
       .map(|_| true)
   }

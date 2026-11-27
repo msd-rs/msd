@@ -165,8 +165,8 @@ fn flatten_requests_by_object(state: AppStateRef, requests: Vec<SqlRequest>) -> 
         vec![SqlRequest::Query(query_req)]
       }
       SqlRequest::Insert(insert_req) => {
-        let sub_requests = match state.db.get_schema(&insert_req.table) {
-          Ok(schema) => insert_req.to_table(&schema).unwrap_or_default(),
+        let sub_requests = match state.db.get_schema_arc(&insert_req.table) {
+          Ok(schema) => insert_req.to_table(&schema.table).unwrap_or_default(),
           Err(e) => {
             warn!(%e, table = insert_req.table.as_str(), "Failed to get schema");
             vec![]

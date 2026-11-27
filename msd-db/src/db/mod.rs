@@ -22,6 +22,9 @@ use wildcard::Wildcard;
 
 use crate::errors::DbError;
 use crate::request::{Broadcast, MsdRequest};
+use crate::schema::{
+  AUTO_GROUP_COL_THRESHOLD, DEFAULT_AUTO_GROUP_SIZE, TableSchema, get_table_meta_ci,
+};
 use crate::worker::{Chan, WorkSender, Worker};
 
 const SCHEMA_TABLE_NAME: &'static str = "__SCHEMA__";
@@ -31,6 +34,8 @@ const TABLE_SCHEMA_KEY_PREFIX: &'static str = "table.";
 pub struct MsdDbOptions {
   pub worker_count: usize,
   pub refresh_interval: i64,
+  /// Maximum in-memory cache size across all workers in bytes (0 = unlimited).
+  pub max_cache_bytes: usize,
 }
 
 /// MSD Database
@@ -38,7 +43,7 @@ pub struct MsdDb<S: MsdStore> {
   store: Arc<S>,
   workers: Arc<WorkSender>,
   // all schemas in memory for quick access, key is table name
-  schemas: Arc<RwLock<HashMap<SmolStr, Table>>>,
+  schemas: Arc<RwLock<HashMap<SmolStr, Arc<TableSchema>>>>,
   // all objects for each table in memory for quick access, key is table name, value is set of objects
   objects: Arc<RwLock<HashMap<SmolStr, HashSet<SmolStr>>>>,
   flusher: mpsc::Sender<Broadcast>,
@@ -62,9 +67,20 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     }
 
     let workers = Arc::new(WorkSender::new(workers));
+    let worker_cache_bytes = if options.max_cache_bytes == 0 {
+      0
+    } else {
+      (options.max_cache_bytes / options.worker_count.max(1)).max(1)
+    };
 
     for (i, rx) in workers_rx.into_iter().enumerate() {
-      let worker = Worker::new(i, store.clone(), workers.clone(), options.refresh_interval);
+      let worker = Worker::new(
+        i,
+        store.clone(),
+        workers.clone(),
+        options.refresh_interval,
+        worker_cache_bytes,
+      );
       tokio::spawn(worker.run(rx));
     }
 
@@ -98,7 +114,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
         let mut objects_map = HashMap::new();
         for name in schema_map.keys() {
           // Skip objects loading for KV tables
-          if schema_map.get(name).map(|t| t.is_kv()).unwrap_or(false) {
+          if schema_map.get(name).map(|s| s.is_kv).unwrap_or(false) {
             continue;
           }
           match db.load_objects_for_table(name.as_str()) {
@@ -111,16 +127,21 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
           }
         }
 
+        let worker_schemas: HashMap<SmolStr, Table> = schema_map
+          .iter()
+          .map(|(k, v)| (k.clone(), v.table.clone()))
+          .collect();
+
         {
           let mut schemas = db.schemas.write().unwrap();
-          *schemas = schema_map.clone();
+          *schemas = schema_map;
         }
         {
           let mut objects = db.objects.write().unwrap();
           *objects = objects_map;
         }
 
-        db.request(MsdRequest::update_schema(schema_map)).await?;
+        db.request(MsdRequest::update_schema(worker_schemas)).await?;
       }
       Err(err) => {
         warn!(?err, "Failed to load database schema");
@@ -141,13 +162,17 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     let key = req.deref();
     match key.is_broadcast() {
       true => {
-        match &req {
-          MsdRequest::Broadcast(Broadcast::CreateTable(name, table)) => {
-            self.create_table(name, table)?;
+        let req = match req {
+          MsdRequest::Broadcast(Broadcast::CreateTable(name, mut table)) => {
+            self.create_table(&name, &mut table)?;
+            MsdRequest::Broadcast(Broadcast::CreateTable(name, table))
           }
-          MsdRequest::Broadcast(Broadcast::DropTable(name)) => self.drop_table(name)?,
-          _ => {}
-        }
+          MsdRequest::Broadcast(Broadcast::DropTable(ref name)) => {
+            self.drop_table(name)?;
+            req
+          }
+          other => other,
+        };
         self.workers.broadcast(req)?;
       }
       false => match req {
@@ -352,18 +377,26 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     })
   }
 
+  pub fn get_schema_arc(&self, table: &str) -> Result<Arc<TableSchema>, DbError> {
+    let guard = self
+      .schemas
+      .read()
+      .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
+    guard
+      .get(table)
+      .cloned()
+      .ok_or(DbError::TableNotFound(table.into()))
+  }
+
   pub fn get_schema(&self, table: &str) -> Result<Table, DbError> {
-    let result = (|| {
-      let guard = self
-        .schemas
-        .read()
-        .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
-      guard
-        .get(table)
-        .cloned()
-        .ok_or(DbError::TableNotFound(table.into()))
-    })();
-    result
+    let guard = self
+      .schemas
+      .read()
+      .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
+    guard
+      .get(table)
+      .map(|s| s.table.clone())
+      .ok_or(DbError::TableNotFound(table.into()))
   }
 
   pub fn list_tables(&self) -> Result<HashMap<SmolStr, Table>, DbError> {
@@ -372,7 +405,12 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
       .read()
       .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
 
-    Ok(guard.clone())
+    Ok(
+      guard
+        .iter()
+        .map(|(k, v)| (k.clone(), v.table.clone()))
+        .collect(),
+    )
   }
 
   /// get the underlying store
@@ -510,8 +548,8 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     Ok(objects)
   }
 
-  fn load_schema(&self) -> Result<HashMap<SmolStr, Table>, DbError> {
-    let mut schema_map: HashMap<SmolStr, Table> = HashMap::new();
+  fn load_schema(&self) -> Result<HashMap<SmolStr, Arc<TableSchema>>, DbError> {
+    let mut schema_map: HashMap<SmolStr, Arc<TableSchema>> = HashMap::new();
     self.store.prefix_with(
       TABLE_SCHEMA_KEY_PREFIX.as_bytes(),
       None,
@@ -522,7 +560,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
           unsafe { str::from_utf8_unchecked(&k[TABLE_SCHEMA_KEY_PREFIX.len()..]).into() };
         match DbBinary::from_bytes(&v) {
           Ok(table) => {
-            schema_map.insert(key, table);
+            schema_map.insert(key, Arc::new(TableSchema::from_table(table)));
           }
           Err(err) => {
             warn!(key=key.as_str(), ?v, %err, "failed to deserialize table for schema entry");
@@ -534,7 +572,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     Ok(schema_map)
   }
 
-  fn create_table(&self, name: &str, table: &Table) -> Result<(), DbError> {
+  fn create_table(&self, name: &str, table: &mut Table) -> Result<(), DbError> {
     // Before creating the table, validate its schema
 
     // must have at least one column
@@ -550,6 +588,14 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
         return Err(DbError::InvalidTableSchema(
           "KV table must have exactly 2 columns (key, value)".to_string(),
         ));
+      }
+      if let Some(group_size) = get_table_meta_ci(table, "groupSize") {
+        let val = group_size.get_u32().copied().unwrap_or(1);
+        if val != 0 {
+          return Err(DbError::InvalidTableSchema(
+            "KV table does not support groupSize".to_string(),
+          ));
+        }
       }
       for col in table.columns() {
         if col.kind != DataType::String && col.kind != DataType::Bytes {
@@ -579,7 +625,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
       }
 
       // chunkSize should be UInt32 and greater than 0 if exists
-      if let Some(chunk_size) = table.get_table_meta("chunkSize") {
+      if let Some(chunk_size) = get_table_meta_ci(table, "chunkSize") {
         // if chunkSize metadata exists, it must be of type UInt32
         let chunk_size = chunk_size.get_u32().ok_or(DbError::InvalidTableSchema(
           "chunkSize metadata must be of type UInt32".to_string(),
@@ -591,8 +637,30 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
         }
       }
 
+      // groupSize: case-insensitive, must be UInt32 if present; auto-set for wide tables if omitted
+      let existing_group_key = table.metadata().and_then(|meta| {
+        meta
+          .keys()
+          .find(|k| k.eq_ignore_ascii_case("groupSize"))
+          .cloned()
+      });
+      if let Some(existing_key) = existing_group_key {
+        let gs = table
+          .get_table_meta(&existing_key)
+          .and_then(|v| v.get_u32())
+          .copied()
+          .ok_or_else(|| {
+            DbError::InvalidTableSchema("groupSize metadata must be of type UInt32".to_string())
+          })?;
+        if existing_key != "groupSize" {
+          table.set_table_meta("groupSize", Variant::UInt32(gs))?;
+        }
+      } else if table.column_count() > AUTO_GROUP_COL_THRESHOLD {
+        table.set_table_meta("groupSize", Variant::UInt32(DEFAULT_AUTO_GROUP_SIZE))?;
+      }
+
       // round should be a valid time unit string if exists
-      if let Some(round) = table.get_table_meta("round") {
+      if let Some(round) = get_table_meta_ci(table, "round") {
         // if round metadata exists, it must be of type String
         let round = round.get_str().ok_or(DbError::InvalidTableSchema(
           "round metadata must be of type String".to_string(),
@@ -603,7 +671,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
         })?;
       }
 
-      if let Some(chan) = table.get_table_meta("chan") {
+      if let Some(chan) = get_table_meta_ci(table, "chan") {
         // if chan metadata exists, it must be of type String
         let _chan = chan.get_str().ok_or(DbError::InvalidTableSchema(
           "chan metadata must be of type String".to_string(),
@@ -615,11 +683,11 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
           for chan in chans {
             for target in chan.tables() {
               let schema = self.schemas.read().unwrap();
-              let target_table = schema
+              let target_schema = schema
                 .get(target)
                 .ok_or(DbError::TableNotFound(target.clone()))?;
 
-              if !chan.match_target(target_table) {
+              if !chan.match_target(&target_schema.table) {
                 return Err(DbError::InvalidTableSchema(format!(
                   "chan targets have different schema for '{}' and '{}'",
                   target, name
@@ -645,9 +713,10 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
       .put(key.as_bytes(), value, SCHEMA_TABLE_NAME, None)?;
 
     let name: SmolStr = name.into();
+    let table_schema = Arc::new(TableSchema::from_table(table.clone()));
 
     let mut schemas = self.schemas.write().unwrap();
-    schemas.insert(name.clone(), table.clone());
+    schemas.insert(name.clone(), table_schema);
     let mut objects = self.objects.write().unwrap();
     objects.insert(name.clone(), HashSet::new());
     Ok(())
@@ -675,7 +744,7 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
       .schemas
       .read()
       .ok()
-      .and_then(|guard| guard.get(table_name).map(|t| t.is_kv()))
+      .and_then(|guard| guard.get(table_name).map(|s| s.is_kv))
       .unwrap_or(false)
   }
 
@@ -718,13 +787,8 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
   }
 
   fn handle_kv_query(&self, req: &QueryRequest) -> Result<Table, DbError> {
-    let schema = self
-      .schemas
-      .read()
-      .map_err(|_| DbError::InternalError("Lock poisoned".into()))?
-      .get(&req.key.table)
-      .cloned()
-      .ok_or(DbError::TableNotFound(req.key.table.clone()))?;
+    let schema_arc = self.get_schema_arc(&req.key.table)?;
+    let schema = &schema_arc.table;
 
     let key_col = schema
       .column_by_index(0)
@@ -829,23 +893,36 @@ impl<S: MsdStore + Send + Sync + 'static> MsdDb<S> {
     field: SmolStr,
     desc: SmolStr,
   ) -> Result<(), DbError> {
-    let mut guard = self
-      .schemas
-      .write()
-      .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
-    let table = guard
-      .get_mut(&table_name)
-      .ok_or(DbError::TableNotFound(table_name.clone()))?;
+    let updated_table = {
+      let mut guard = self
+        .schemas
+        .write()
+        .map_err(|_| DbError::InternalError("Lock poisoned".into()))?;
+      let current = guard
+        .get(&table_name)
+        .ok_or(DbError::TableNotFound(table_name.clone()))?;
+      let mut table = current.table.clone();
 
-    if field.is_empty() {
-      table.set_table_meta("desc", desc.as_str().into())?;
-    } else {
-      table.set_field_meta(field, "desc", desc.as_str().into())?;
-    }
+      if field.is_empty() {
+        table.set_table_meta("desc", desc.as_str().into())?;
+      } else {
+        table.set_field_meta(field, "desc", desc.as_str().into())?;
+      }
 
-    let key = format!("{}{}", TABLE_SCHEMA_KEY_PREFIX, table_name.as_str());
-    let value = table.to_bytes()?;
-    self.store.put(key, value, SCHEMA_TABLE_NAME, None)?;
+      let key = format!("{}{}", TABLE_SCHEMA_KEY_PREFIX, table_name.as_str());
+      let value = table.to_bytes()?;
+      self.store.put(key, value, SCHEMA_TABLE_NAME, None)?;
+
+      guard.insert(
+        table_name.clone(),
+        Arc::new(TableSchema::from_table(table.clone())),
+      );
+      table
+    };
+
+    let _ = self
+      .workers
+      .broadcast(MsdRequest::create_table(table_name, updated_table));
 
     Ok(())
   }

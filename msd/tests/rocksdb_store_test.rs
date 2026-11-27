@@ -4,7 +4,7 @@
 use std::fs::{exists, remove_dir_all};
 
 use anyhow::Result;
-use msd_store::{MsdStore, RocksDbStore};
+use msd_store::{MsdStore, RocksDbStore, StoreBatchOp};
 
 fn setup_debug_logging() {
   let filter = tracing_subscriber::EnvFilter::from_default_env();
@@ -125,5 +125,62 @@ fn store_ttl_test() -> Result<()> {
   let fetched_value = db.get(key_b.as_bytes(), "default")?;
   assert_eq!(fetched_value, Some(value.clone()));
 
+  Ok(())
+}
+
+#[test]
+fn store_write_batch_and_multi_get_test() -> Result<()> {
+  let db_path = "/tmp/msd_db_batch_test";
+  if exists(db_path)? {
+    remove_dir_all(db_path)?;
+  }
+  let db = RocksDbStore::new(db_path)?;
+  assert!(db.new_table("t_batch")?);
+
+  let ops = [
+    StoreBatchOp::Put {
+      key: b"obj1\x00\x00\x00.0001",
+      value: b"v1",
+    },
+    StoreBatchOp::Put {
+      key: b"obj1\x00\x00\x01.0001",
+      value: b"v2",
+    },
+    StoreBatchOp::Put {
+      key: b"obj2\x00\x00\x00.0001",
+      value: b"v3",
+    },
+  ];
+  db.write_batch("t_batch", &ops)?;
+
+  let keys: [&[u8]; 4] = [
+    b"obj1\x00\x00\x00.0001",
+    b"obj1\x00\x00\x01.0001",
+    b"missing_key",
+    b"obj2\x00\x00\x00.0001",
+  ];
+  let vals = db.multi_get(&keys, "t_batch")?;
+  assert_eq!(
+    vals,
+    vec![
+      Some(b"v1".to_vec()),
+      Some(b"v2".to_vec()),
+      None,
+      Some(b"v3".to_vec()),
+    ]
+  );
+
+  // DeleteRange removes obj1 keys but preserves obj2
+  db.write_batch(
+    "t_batch",
+    &[StoreBatchOp::DeleteRange {
+      start: b"obj1\x00",
+      end: b"obj1\x01",
+    }],
+  )?;
+  let vals_after = db.multi_get(&keys, "t_batch")?;
+  assert_eq!(vals_after, vec![None, None, None, Some(b"v3".to_vec())]);
+
+  let _ = remove_dir_all(db_path);
   Ok(())
 }
