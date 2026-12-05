@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.30] - 2026-12-05
+
+### Added
+
+- Improve thousand column table performance, table create can with a meta 'groupSize' enable automatic column partition, so read/write will be more quickly.
+- A table frame internal serialize v2 format, with column offset, more efficiently for pick up column. 
+- Upgrade dependence.
+
+
 ## [0.1.29] - 2026-11-22
 
 - python: Remove python implementation, use native implementation instead
