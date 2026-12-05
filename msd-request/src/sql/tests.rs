@@ -62,7 +62,13 @@ fn test_sql_parse_create_table() -> Result<()> {
       assert_eq!(agg_amount, Some(Variant::String("diff_prev".into())));
 
       let chan_meta = table.get_table_meta("chan").cloned();
-      assert_eq!(chan_meta, Some(Variant::String("stock_kline_1m:ts,changed_if(open, close),changed_if(high, close),changed_if(low, close),close,volume,amount".into())));
+      assert_eq!(
+        chan_meta,
+        Some(Variant::String(
+          "stock_kline_1m:ts,changed_if(open, close),changed_if(high, close),changed_if(low, close),close,volume,amount\n   stock_kline_1d:ts,open,changed_if(high, close),changed_if(low, close),close,volume,amount"
+            .into()
+        ))
+      );
     }
     _ => panic!("Expected CreateTable request"),
   }

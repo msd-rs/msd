@@ -43,13 +43,13 @@ impl Permission {
 
   pub fn from_jwt(token: &str, secret: &str) -> anyhow::Result<Self> {
     let validation = jsonwebtoken::Validation::default();
-    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes());
+    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?;
     let token_data = jsonwebtoken::decode::<Permission>(token, &key, &validation)?;
     Ok(token_data.claims)
   }
 
   pub fn to_jwt(&self, secret: &str) -> anyhow::Result<String> {
-    let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
+    let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())?;
     let token = jsonwebtoken::encode(&jsonwebtoken::Header::default(), self, &key)?;
     Ok(token)
   }

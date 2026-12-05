@@ -11,8 +11,8 @@ use msd_table::{DataType as TableDataType, Field, RowsTable, Table, Variant};
 use smol_str::SmolStr;
 use sqlparser::ast::{
   BinaryOperator, ColumnOption, CommentObject, CreateTableOptions, Expr, FromTable,
-  FunctionArguments, Ident, LimitClause, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
-  TableFactor, UnaryOperator, Value, ValueWithSpan,
+  FunctionArguments, Ident, InTarget, LimitClause, ObjectName, Query, Select, SelectItem,
+  SetExpr, Statement, TableFactor, UnaryOperator, Value, ValueWithSpan,
 };
 use sqlparser::parser::{Parser, ParserError};
 
@@ -780,7 +780,11 @@ fn parse_filter_common(
       }
       Ok(())
     }
-    Expr::InList { expr, list, .. } => {
+    Expr::In {
+      expr,
+      target: InTarget::List(list),
+      ..
+    } => {
       let expr = expr_to_string(&expr)?;
       if expr == "obj" {
         for item in list {

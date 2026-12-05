@@ -59,7 +59,7 @@ mod tests {
   async fn test_handle_health() {
     assert_eq!(
       handle_health().await,
-      format!("MSD v{}", env!("CARGO_PKG_VERSION"))
+      format!("OK, MSD v{}", env!("CARGO_PKG_VERSION"))
     );
   }
 }

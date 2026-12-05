@@ -9,7 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 bincode-next.workspace = true
 axum = { version = "0.8", features = ["ws"] }
-axum-streams = { version = "0.30", features = ["json"] }
+axum-streams = { version = "0.31", features = ["json"] }
 clap.workspace = true
 colored = "3"
 csv.workspace = true
@@ -17,7 +17,7 @@ dotenvy.workspace = true
 futures.workspace = true
 http-body = "1"
 http-body-util = "0.1"
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 memchr = "2"
 msd-db = { path = "../msd-db" }
 msd-request = { path = "../msd-request" }
@@ -38,11 +38,11 @@ rmcp = { version = "3.4", features = [
   "schemars",
 ] }
 rustc-hash.workspace = true
-rustyline = { version = "18", features = ["derive"] }
+rustyline = { version = "19", features = ["derive"] }
 schemars = "1.2"
 serde.workspace = true
 serde_json.workspace = true
-simd-csv = "0.14"
+simd-csv = "0.19"
 time.workspace = true
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
